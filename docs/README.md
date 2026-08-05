@@ -81,3 +81,12 @@ pkg/               → 代码实现（"做出来"）
 - [OpenSpec Specs](../openspec/specs/) - 能力规格
 - [历史规格](../specs/) - 旧格式需求规格（归档）
 - [Prompts](../prompts/) - AI 提示词模板（只读参考）
+
+---
+
+## 性能基准
+
+| 文档 | 说明 |
+| --- | --- |
+| [benchmarks/daghttp-vs-daghttpbase.md](./benchmarks/daghttp-vs-daghttpbase.md) | 同步 DAG HTTP 端点与非 DAG handler 端点的端到端对照基准 |
+| [benchmarks/README.md](./benchmarks/README.md) | 基准文档索引与复现命令 |
