@@ -51,6 +51,8 @@ type LineStore interface {
 	RecordSignalDelivery(ctx context.Context, entityID, signalName, deliveryID string) (bool, error)
 	ListRunnableInstances(ctx context.Context) ([]*dagv1.EntityRef, error)
 	ListWaitingTimeouts(ctx context.Context, now time.Time) ([]*WaitingInstance, error)
+	// ForgetInstance 移除终态实体记录；WAITING/RUNNING/COMPENSATING 或被未终态父引用时拒绝。
+	ForgetInstance(ctx context.Context, ref *dagv1.EntityRef) error
 	Close() error
 }
 
@@ -69,9 +71,13 @@ type Engine interface {
 	GetInstance(ctx context.Context, ref *dagv1.EntityRef) (*dagv1.EntityInstance, error)
 	CancelInstance(ctx context.Context, ref *dagv1.EntityRef) error
 	DeliverSignal(ctx context.Context, delivery *dagv1.SignalDelivery) error
+	// RunOnce 执行一次全局 Tick：处理到期 WAITING 超时，并推进全部 runnable 实例。
 	RunOnce(ctx context.Context) error
-	// DrainInstance 循环 RunOnce 直至实例终态、WAITING、ctx 取消或 hop 上限耗尽。
+	// DrainInstance 对指定实例循环执行作用域调度步（ProcessOne + 可选沿边子树），
+	// 直至终态、WAITING、无法继续推进、ctx 取消或 hop 上限耗尽。默认不调用全局 RunOnce。
 	DrainInstance(ctx context.Context, ref *dagv1.EntityRef, opts ...Option) (*dagv1.EntityInstance, error)
+	// ForgetInstance 从 LineStore 移除指定实体记录（遵守保留规则）。
+	ForgetInstance(ctx context.Context, ref *dagv1.EntityRef) error
 	Close() error
 }
 

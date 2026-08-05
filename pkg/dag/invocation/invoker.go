@@ -23,6 +23,7 @@ type InvokeRequest struct {
 	CorrelationId  string
 	Parent         *dagv1.EntityRef
 	// Options 透传给 StartInstance 与 DrainInstance（hop 上限、resolver 等）。
+	// 会叠加在同步默认 Options 之上（后者可被覆盖）。
 	Options []dag.Option
 }
 
@@ -43,10 +44,21 @@ type InvokeResult struct {
 //   - DrainInstance 返回 error（上下文取消、hop 上限耗尽、底层错误）时透传该 error，
 //     并在可读取当前实例/snapshot 时附带部分结果。
 //
+// 同步默认：关闭全量 journal，并在成功读取终态后 Forget（WAITING / 错误路径不 Forget）。
 // Invoker 不替代 dag.Engine，也不改变 Engine 既有生命周期接口语义。
 type Invoker struct {
 	engine dag.Engine
 	store  dag.LineStore
+}
+
+// SyncDefaultOptions 返回同步 Invoke 注入的默认 Options。
+// 调用方可在 InvokeRequest.Options 中覆盖（后写生效）。
+func SyncDefaultOptions() []dag.Option {
+	return []dag.Option{
+		dag.WithEnableJournal(false),
+		dag.WithForgetOnTerminal(true),
+		dag.WithDrainChildren(true),
+	}
 }
 
 // NewInvoker 创建 Invoker。engine 与 store 不可为 nil。
@@ -72,6 +84,9 @@ func (inv *Invoker) Invoke(ctx context.Context, req *InvokeRequest) (*InvokeResu
 		return nil, errors.New("invocation: InvokeRequest.Ref is required")
 	}
 
+	opts := mergeInvokeOptions(req.Options...)
+	o := dag.MergeOptions(opts...)
+
 	startReq := &dagv1.StartInstanceRequest{
 		Ref:            req.Ref,
 		TypeKey:        req.TypeKey,
@@ -81,12 +96,12 @@ func (inv *Invoker) Invoke(ctx context.Context, req *InvokeRequest) (*InvokeResu
 		CorrelationId:  req.CorrelationId,
 		Parent:         req.Parent,
 	}
-	inst, err := inv.engine.StartInstance(ctx, startReq, req.Options...)
+	inst, err := inv.engine.StartInstance(ctx, startReq, opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	drained, err := inv.engine.DrainInstance(ctx, req.Ref, req.Options...)
+	drained, err := inv.engine.DrainInstance(ctx, req.Ref, opts...)
 	if drained != nil {
 		inst = drained
 	}
@@ -96,7 +111,34 @@ func (inv *Invoker) Invoke(ctx context.Context, req *InvokeRequest) (*InvokeResu
 			result.Snapshot = snap
 		}
 	}
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	if inst != nil && inst.Status == dagv1.InstanceStatus_INSTANCE_STATUS_WAITING {
+		return result, nil
+	}
+	if o.ForgetOnTerminal && inst != nil && shouldForgetTerminal(inst.Status, o.RetainOnFailure) {
+		_ = inv.engine.ForgetInstance(ctx, req.Ref)
+	}
+	return result, nil
+}
+
+func mergeInvokeOptions(user ...dag.Option) []dag.Option {
+	base := SyncDefaultOptions()
+	return append(base, user...)
+}
+
+func shouldForgetTerminal(status dagv1.InstanceStatus, retainOnFailure bool) bool {
+	switch status {
+	case dagv1.InstanceStatus_INSTANCE_STATUS_COMPLETED:
+		return true
+	case dagv1.InstanceStatus_INSTANCE_STATUS_FAILED,
+		dagv1.InstanceStatus_INSTANCE_STATUS_COMPENSATED,
+		dagv1.InstanceStatus_INSTANCE_STATUS_CANCELLED:
+		return !retainOnFailure
+	default:
+		return false
+	}
 }
 
 // IsTerminal 报告实例状态是否为终态（COMPLETED/FAILED/COMPENSATED/CANCELLED）。

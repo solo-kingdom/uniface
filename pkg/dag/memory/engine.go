@@ -143,7 +143,31 @@ func (e *Engine) DeliverSignal(ctx context.Context, delivery *dagv1.SignalDelive
 	if outSnap != snap {
 		commit.OutputSnapshot = outSnap
 	}
-	return e.store.CommitHop(ctx, commit)
+	return e.store.commitHop(ctx, commit, e.journalEnabled())
+}
+
+func (e *Engine) journalEnabled() bool {
+	if e.opts == nil {
+		return true
+	}
+	return e.opts.EnableJournal
+}
+
+// ForgetInstance 回收终态实例并清理 entityLocks 槽位。
+func (e *Engine) ForgetInstance(ctx context.Context, ref *dagv1.EntityRef) error {
+	if e.closed {
+		return dag.ErrStoreClosed
+	}
+	if ref == nil || ref.EntityId == "" {
+		return dag.ErrInstanceNotFound
+	}
+	unlock := e.lockEntity(ref.EntityId)
+	defer unlock()
+	if err := e.store.ForgetInstance(ctx, ref); err != nil {
+		return err
+	}
+	e.entityLocks.Delete(ref.EntityId)
+	return nil
 }
 
 func signalNameAccepted(waiting *dag.WaitingInstance, name string) bool {
@@ -161,6 +185,8 @@ func signalNameAccepted(waiting *dag.WaitingInstance, name string) bool {
 	return false
 }
 
+// RunOnce 执行一次全局 Tick：处理到期 WAITING 超时，再推进全部 runnable 实例。
+// 同步排空指定实例应使用 DrainInstance，而非依赖 RunOnce。
 func (e *Engine) RunOnce(ctx context.Context) error {
 	sched := NewScheduler(e.reg, e.store, e.resolver, e.opts)
 	timeouts, err := e.store.ListWaitingTimeouts(ctx, time.Now())
@@ -210,6 +236,17 @@ func NewScheduler(reg *Registry, store *LineStore, resolver dag.GraphResolver, o
 	return &Scheduler{reg: reg, store: store, resolver: resolver, opts: opts}
 }
 
+func (s *Scheduler) journalEnabled() bool {
+	if s.opts == nil {
+		return true
+	}
+	return s.opts.EnableJournal
+}
+
+func (s *Scheduler) commitHop(ctx context.Context, commit *dagv1.HopCommit) error {
+	return s.store.commitHop(ctx, commit, s.journalEnabled())
+}
+
 func (s *Scheduler) Tick(ctx context.Context) error {
 	refs, err := s.store.ListRunnableInstances(ctx)
 	if err != nil {
@@ -248,7 +285,7 @@ func (s *Scheduler) processTimeout(ctx context.Context, w *dag.WaitingInstance) 
 		return err
 	}
 	idem := runtime.HopIdempotencyKey(w.Ref.EntityId, inst.CurrentNodeId, inst.Sequence)
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            w.Ref,
 		NodeId:         inst.CurrentNodeId,
 		InputSequence:  inst.Sequence,
@@ -481,7 +518,7 @@ func (s *Scheduler) commitCompute(ctx context.Context, inst *dagv1.EntityInstanc
 	if _, isSpawn := mutation.Intent.(*dagv1.EntityMutation_Spawn); isSpawn {
 		journalKind = dagv1.JournalKind_JOURNAL_KIND_SPAWNED
 	}
-	if err := s.store.CommitHop(ctx, &dagv1.HopCommit{
+	if err := s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         node.NodeId,
 		InputSequence:  inst.Sequence,
@@ -566,7 +603,7 @@ func (s *Scheduler) processJoin(ctx context.Context, inst *dagv1.EntityInstance,
 		return err
 	}
 	idem := runtime.HopIdempotencyKey(inst.Ref.EntityId, node.NodeId, inst.Sequence)
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         node.NodeId,
 		InputSequence:  inst.Sequence,
@@ -656,9 +693,15 @@ func (s *Scheduler) checkDynamicBarrier(ctx context.Context, inst *dagv1.EntityI
 	}
 	expected := int(db.ExpectedCount)
 	if expected == 0 {
-		spawned, err := s.store.ListSpawnedFromJournal(ctx, inst.Ref)
+		spawned, err := s.store.ListSpawnedRefs(ctx, inst.Ref)
 		if err != nil {
 			return false, false, err
+		}
+		if len(spawned) == 0 {
+			spawned, err = s.store.ListSpawnedFromJournal(ctx, inst.Ref)
+			if err != nil {
+				return false, false, err
+			}
 		}
 		for _, ref := range spawned {
 			child, err := s.store.GetInstance(ctx, ref)
@@ -705,7 +748,7 @@ func (s *Scheduler) failNoTransition(ctx context.Context, inst *dagv1.EntityInst
 		return err
 	}
 	idem := runtime.HopIdempotencyKey(inst.Ref.EntityId, node.NodeId, inst.Sequence)
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         node.NodeId,
 		InputSequence:  inst.Sequence,
@@ -764,11 +807,10 @@ func (s *Scheduler) compensateOneFrame(ctx context.Context, inst *dagv1.EntityIn
 	}
 	frame := saga.Stack[len(saga.Stack)-1]
 	idem := runtime.CompensationIdempotencyKey(inst.Ref.EntityId, frame.ForwardSequence, frame.CompensatorUnitId)
-	journal, _ := s.store.ListJournal(ctx, inst.Ref)
-	for _, j := range journal {
-		if j.IdempotencyKey == idem && j.Kind == dagv1.JournalKind_JOURNAL_KIND_COMPENSATION_COMMITTED {
-			return nil
-		}
+	if ok, err := s.store.HasCommittedKey(inst.Ref, idem, dagv1.JournalKind_JOURNAL_KIND_COMPENSATION_COMMITTED); err != nil {
+		return err
+	} else if ok {
+		return nil
 	}
 	record, err := s.store.CreateExecution(ctx, &dagv1.ExecutionRecord{
 		IdempotencyKey: idem,
@@ -806,7 +848,7 @@ func (s *Scheduler) compensateOneFrame(ctx context.Context, inst *dagv1.EntityIn
 	if err := comp.Compensate(ctx, compCtx); err != nil {
 		return s.handleCompensationError(ctx, frame, record, err)
 	}
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         frame.NodeId,
 		InputSequence:  frame.ForwardSequence,
@@ -871,7 +913,7 @@ func (s *Scheduler) commitTerminal(ctx context.Context, inst *dagv1.EntityInstan
 		return err
 	}
 	idem := runtime.HopIdempotencyKey(inst.Ref.EntityId, node.NodeId, inst.Sequence)
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         node.NodeId,
 		InputSequence:  inst.Sequence,
@@ -888,7 +930,7 @@ func (s *Scheduler) commitTerminalOutcome(ctx context.Context, inst *dagv1.Entit
 	if outcome == dagv1.TerminalOutcome_TERMINAL_OUTCOME_FAILURE {
 		status = dagv1.InstanceStatus_INSTANCE_STATUS_FAILED
 	}
-	return s.store.CommitHop(ctx, &dagv1.HopCommit{
+	return s.commitHop(ctx, &dagv1.HopCommit{
 		Ref:            inst.Ref,
 		NodeId:         node.NodeId,
 		InputSequence:  inst.Sequence,

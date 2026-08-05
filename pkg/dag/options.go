@@ -7,6 +7,9 @@ import (
 )
 
 // Options 引擎操作级配置。
+//
+// 底层 Engine/LineStore 默认偏保守：保留 journal、不自动 Forget、Drain 沿边推进子树。
+// 同步 Invoker 路径会显式注入更激进的默认（关 journal + 终态 Forget），见 invocation 包。
 type Options struct {
 	DefaultRetryPolicy RetryOptions
 	SchedulerInterval  time.Duration
@@ -20,6 +23,18 @@ type Options struct {
 	DrainAbsoluteMax int
 	// DrainMinHops 推导 hop 下限，默认 1。
 	DrainMinHops int
+	// EnableJournal 为 true 时 CommitHop 追加全量 LineJournalEntry（含 snapshot 深拷贝）。
+	// 底层默认 true；关闭时仍维护热幂等键与热 spawnedRefs。
+	EnableJournal bool
+	// ForgetOnTerminal 为 true 时同步 Invoke 在成功读取终态后回收实例。
+	// 底层默认 false（安全）；WAITING / 非终态禁止 Forget。
+	ForgetOnTerminal bool
+	// RetainOnFailure 为 true 时失败终态（FAILED/COMPENSATED/CANCELLED）不自动 Forget。
+	// 默认 false（与 COMPLETED 同策略可回收）。
+	RetainOnFailure bool
+	// DrainChildren 为 true 时 DrainInstance 沿 parent→children 边推进子树。
+	// 底层默认 true；设为 false 时调用方或 RunOnce Tick 负责推进孩子。
+	DrainChildren bool
 }
 
 // RetryOptions 重试配置。
@@ -38,11 +53,15 @@ func (o *Options) Apply(opts ...Option) *Options {
 	return o
 }
 
-// DefaultOptions 返回默认配置。
+// DefaultOptions 返回底层偏保守的默认配置。
 func DefaultOptions() *Options {
 	return &Options{
 		DefaultRetryPolicy: RetryOptions{MaxAttempts: 3},
 		SchedulerInterval:  100 * time.Millisecond,
+		EnableJournal:      true,
+		ForgetOnTerminal:   false,
+		RetainOnFailure:    false,
+		DrainChildren:      true,
 	}
 }
 
@@ -91,6 +110,35 @@ func WithDrainFactor(n int) Option {
 func WithDrainAbsoluteMax(n int) Option {
 	return func(o *Options) {
 		o.DrainAbsoluteMax = n
+	}
+}
+
+// WithEnableJournal 控制是否追加全量 journal（含 snapshot 深拷贝）。
+func WithEnableJournal(enable bool) Option {
+	return func(o *Options) {
+		o.EnableJournal = enable
+	}
+}
+
+// WithForgetOnTerminal 控制终态实例是否在同步 Invoke 成功后自动 Forget。
+func WithForgetOnTerminal(enable bool) Option {
+	return func(o *Options) {
+		o.ForgetOnTerminal = enable
+	}
+}
+
+// WithRetainOnFailure 控制失败终态是否保留（不自动 Forget）。
+func WithRetainOnFailure(retain bool) Option {
+	return func(o *Options) {
+		o.RetainOnFailure = retain
+	}
+}
+
+// WithDrainChildren 控制 DrainInstance 是否沿边推进子实例。
+// false 时 Drain 仅推进指定 ref，子树由调用方或 RunOnce 负责。
+func WithDrainChildren(enable bool) Option {
+	return func(o *Options) {
+		o.DrainChildren = enable
 	}
 }
 

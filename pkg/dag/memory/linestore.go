@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -14,28 +15,58 @@ import (
 )
 
 type instanceRecord struct {
-	instance *dagv1.EntityInstance
-	snapshot *dagv1.EntitySnapshot
-	saga     *dagv1.SagaState
-	journal  []*dagv1.LineJournalEntry
-	waiting  *dag.WaitingInstance
+	instance     *dagv1.EntityInstance
+	snapshot     *dagv1.EntitySnapshot
+	saga         *dagv1.SagaState
+	journal      []*dagv1.LineJournalEntry
+	waiting      *dag.WaitingInstance
+	committedKeys map[string]struct{} // IdempotencyKey+JournalKind，热幂等
+	spawnedRefs  []*dagv1.EntityRef   // 热 spawned 子引用（累积）
 }
 
 // LineStore 内存 LineStore 实现。
 type LineStore struct {
-	mu         sync.RWMutex
-	instances  map[string]*instanceRecord
-	executions map[string]*dagv1.ExecutionRecord
-	signals    map[string]struct{}
-	closed     bool
+	mu            sync.RWMutex
+	instances     map[string]*instanceRecord
+	executions    map[string]*dagv1.ExecutionRecord
+	signals       map[string]map[string]struct{} // entityID -> delivery key
+	runnableIndex map[string]*dagv1.EntityRef    // RUNNING / COMPENSATING
+	waitingIndex  map[string]*dag.WaitingInstance
+	enableJournal bool
+	closed        bool
 }
 
 func NewLineStore() *LineStore {
 	return &LineStore{
-		instances:  make(map[string]*instanceRecord),
-		executions: make(map[string]*dagv1.ExecutionRecord),
-		signals:    make(map[string]struct{}),
+		instances:     make(map[string]*instanceRecord),
+		executions:    make(map[string]*dagv1.ExecutionRecord),
+		signals:       make(map[string]map[string]struct{}),
+		runnableIndex: make(map[string]*dagv1.EntityRef),
+		waitingIndex:  make(map[string]*dag.WaitingInstance),
+		enableJournal: true,
 	}
+}
+
+// SetEnableJournal 设置 store 级 journal 默认开关（供直接调用 CommitHop 的测试路径）。
+// Engine/Scheduler 路径以 Options.EnableJournal 为准。
+func (s *LineStore) SetEnableJournal(enable bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enableJournal = enable
+}
+
+// EnableJournal 返回 store 级 journal 默认开关。
+func (s *LineStore) EnableJournal() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.enableJournal
+}
+
+// InstanceCount 返回当前实例数（测试/观测用）。
+func (s *LineStore) InstanceCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.instances)
 }
 
 func (s *LineStore) CreateInstance(ctx context.Context, req *dagv1.StartInstanceRequest, entryNodeID string) (*dagv1.EntityInstance, error) {
@@ -70,10 +101,12 @@ func (s *LineStore) CreateInstance(ctx context.Context, req *dagv1.StartInstance
 	}
 	snap := entity.NewSnapshot(req.Ref, req.TypeKey, 0, req.InitialPayload)
 	s.instances[req.Ref.EntityId] = &instanceRecord{
-		instance: inst,
-		snapshot: snap,
-		saga:     &dagv1.SagaState{},
+		instance:      inst,
+		snapshot:      snap,
+		saga:          &dagv1.SagaState{},
+		committedKeys: make(map[string]struct{}),
 	}
+	s.indexStatusLocked(req.Ref.EntityId, inst.Status, nil)
 	return cloneInstance(inst), nil
 }
 
@@ -133,6 +166,17 @@ func (s *LineStore) GetExecution(ctx context.Context, idempotencyKey string) (*d
 func (s *LineStore) CommitHop(ctx context.Context, commit *dagv1.HopCommit) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.commitHopLocked(commit, s.enableJournal)
+}
+
+// commitHop 按指定 journal 开关提交；Scheduler 应传入 Options.EnableJournal。
+func (s *LineStore) commitHop(ctx context.Context, commit *dagv1.HopCommit, enableJournal bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commitHopLocked(commit, enableJournal)
+}
+
+func (s *LineStore) commitHopLocked(commit *dagv1.HopCommit, enableJournal bool) error {
 	if s.closed {
 		return dag.ErrStoreClosed
 	}
@@ -140,14 +184,18 @@ func (s *LineStore) CommitHop(ctx context.Context, commit *dagv1.HopCommit) erro
 	if err != nil {
 		return err
 	}
-	for _, j := range rec.journal {
-		if j.IdempotencyKey == commit.IdempotencyKey && j.Kind == commit.JournalKind {
-			if commit.JournalKind == dagv1.JournalKind_JOURNAL_KIND_COMPENSATION_COMMITTED {
-				reconcileSagaPop(rec, commit)
-			}
-			return nil
-		}
+	if rec.committedKeys == nil {
+		rec.committedKeys = make(map[string]struct{})
 	}
+	key := committedKey(commit.IdempotencyKey, commit.JournalKind)
+	if _, ok := rec.committedKeys[key]; ok {
+		if commit.JournalKind == dagv1.JournalKind_JOURNAL_KIND_COMPENSATION_COMMITTED {
+			reconcileSagaPop(rec, commit)
+		}
+		return nil
+	}
+
+	prevStatus := rec.instance.Status
 	inst := rec.instance
 	inst.UpdatedAt = timestamppb.Now()
 	switch commit.JournalKind {
@@ -186,28 +234,36 @@ func (s *LineStore) CommitHop(ctx context.Context, commit *dagv1.HopCommit) erro
 		rec.saga.Stack = append(rec.saga.Stack, commit.SagaDelta.Stack...)
 		rec.saga.Records = append(rec.saga.Records, commit.SagaDelta.Records...)
 	}
-	entry := &dagv1.LineJournalEntry{
-		JournalSequence: int64(len(rec.journal) + 1),
-		Kind:            commit.JournalKind,
-		NodeId:          commit.NodeId,
-		InputSequence:   commit.InputSequence,
-		OutputSequence:  inst.Sequence,
-		OutputSnapshot:  entity.CloneSnapshot(rec.snapshot),
-		IdempotencyKey:  commit.IdempotencyKey,
-		CommittedAt:     timestamppb.Now(),
-		SignalName:      commit.SignalName,
-		DeliveryId:      commit.DeliveryId,
-		FailureReason:   commit.FailureReason,
-	}
 	if len(commit.Spawned) > 0 {
-		entry.SpawnedRef = commit.Spawned[0]
-		entry.SpawnedRefs = append([]*dagv1.EntityRef(nil), commit.Spawned...)
+		rec.spawnedRefs = append(rec.spawnedRefs, cloneRefs(commit.Spawned)...)
 	}
-	rec.journal = append(rec.journal, entry)
+	rec.committedKeys[key] = struct{}{}
+
+	if enableJournal {
+		entry := &dagv1.LineJournalEntry{
+			JournalSequence: int64(len(rec.journal) + 1),
+			Kind:            commit.JournalKind,
+			NodeId:          commit.NodeId,
+			InputSequence:   commit.InputSequence,
+			OutputSequence:  inst.Sequence,
+			OutputSnapshot:  entity.CloneSnapshot(rec.snapshot),
+			IdempotencyKey:  commit.IdempotencyKey,
+			CommittedAt:     timestamppb.Now(),
+			SignalName:      commit.SignalName,
+			DeliveryId:      commit.DeliveryId,
+			FailureReason:   commit.FailureReason,
+		}
+		if len(commit.Spawned) > 0 {
+			entry.SpawnedRef = commit.Spawned[0]
+			entry.SpawnedRefs = append([]*dagv1.EntityRef(nil), commit.Spawned...)
+		}
+		rec.journal = append(rec.journal, entry)
+	}
 	if exec, ok := s.executions[commit.IdempotencyKey]; ok {
 		exec.Status = dagv1.ExecutionStatus_EXECUTION_STATUS_COMMITTED
 		exec.CommittedAt = timestamppb.Now()
 	}
+	s.reindexStatusLocked(commit.Ref.EntityId, prevStatus, inst.Status, rec.waiting)
 	return nil
 }
 
@@ -218,9 +274,42 @@ func (s *LineStore) ListJournal(ctx context.Context, ref *dagv1.EntityRef) ([]*d
 	if err != nil {
 		return nil, err
 	}
+	// journal 关闭且无历史条目时返回空切片；若曾以 journal on 写入则仍可读（兼容）。
+	if len(rec.journal) == 0 {
+		return []*dagv1.LineJournalEntry{}, nil
+	}
 	out := make([]*dagv1.LineJournalEntry, len(rec.journal))
 	copy(out, rec.journal)
 	return out, nil
+}
+
+// HasCommittedKey 报告热幂等键是否已提交（不依赖 journal）。
+func (s *LineStore) HasCommittedKey(ref *dagv1.EntityRef, idempotencyKey string, kind dagv1.JournalKind) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, err := s.getRecord(ref)
+	if err != nil {
+		return false, err
+	}
+	if rec.committedKeys == nil {
+		return false, nil
+	}
+	_, ok := rec.committedKeys[committedKey(idempotencyKey, kind)]
+	return ok, nil
+}
+
+// ListSpawnedRefs 返回热路径维护的全部 spawned 子引用。
+func (s *LineStore) ListSpawnedRefs(ctx context.Context, ref *dagv1.EntityRef) ([]*dagv1.EntityRef, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, err := s.getRecord(ref)
+	if err != nil {
+		return nil, err
+	}
+	if len(rec.spawnedRefs) == 0 {
+		return nil, nil
+	}
+	return cloneRefs(rec.spawnedRefs), nil
 }
 
 func (s *LineStore) GetSagaState(ctx context.Context, ref *dagv1.EntityRef) (*dagv1.SagaState, error) {
@@ -237,22 +326,24 @@ func (s *LineStore) RecordSignalDelivery(ctx context.Context, entityID, signalNa
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := runtime.SignalIdempotencyKey(entityID, signalName, deliveryID)
-	if _, ok := s.signals[key]; ok {
+	byEntity, ok := s.signals[entityID]
+	if !ok {
+		byEntity = make(map[string]struct{})
+		s.signals[entityID] = byEntity
+	}
+	if _, ok := byEntity[key]; ok {
 		return false, nil
 	}
-	s.signals[key] = struct{}{}
+	byEntity[key] = struct{}{}
 	return true, nil
 }
 
 func (s *LineStore) ListRunnableInstances(ctx context.Context) ([]*dagv1.EntityRef, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var refs []*dagv1.EntityRef
-	for _, rec := range s.instances {
-		switch rec.instance.Status {
-		case dagv1.InstanceStatus_INSTANCE_STATUS_RUNNING, dagv1.InstanceStatus_INSTANCE_STATUS_COMPENSATING:
-			refs = append(refs, rec.instance.Ref)
-		}
+	refs := make([]*dagv1.EntityRef, 0, len(s.runnableIndex))
+	for _, ref := range s.runnableIndex {
+		refs = append(refs, ref)
 	}
 	return refs, nil
 }
@@ -261,13 +352,11 @@ func (s *LineStore) ListWaitingTimeouts(ctx context.Context, now time.Time) ([]*
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []*dag.WaitingInstance
-	for _, rec := range s.instances {
-		if rec.instance.Status != dagv1.InstanceStatus_INSTANCE_STATUS_WAITING || rec.waiting == nil {
+	for _, w := range s.waitingIndex {
+		if w == nil || w.Deadline.IsZero() || now.Before(w.Deadline) {
 			continue
 		}
-		if !rec.waiting.Deadline.IsZero() && !now.Before(rec.waiting.Deadline) {
-			out = append(out, rec.waiting)
-		}
+		out = append(out, w)
 	}
 	return out, nil
 }
@@ -279,12 +368,14 @@ func (s *LineStore) SetWaiting(ref *dagv1.EntityRef, nodeID string, w *dag.Waiti
 	if err != nil {
 		return err
 	}
+	prev := rec.instance.Status
 	rec.waiting = w
 	rec.instance.Status = dagv1.InstanceStatus_INSTANCE_STATUS_WAITING
 	if nodeID != "" {
 		rec.instance.CurrentNodeId = nodeID
 	}
 	rec.instance.UpdatedAt = timestamppb.Now()
+	s.reindexStatusLocked(ref.EntityId, prev, rec.instance.Status, rec.waiting)
 	return nil
 }
 
@@ -333,6 +424,7 @@ func (s *LineStore) ListChildrenByCorrelationPrefix(parent *dagv1.EntityRef, pre
 }
 
 // ListSpawnedFromJournal 返回最近一次 SPAWNED journal 中的子实例 ref。
+// journal 关闭时回退到热 spawnedRefs（兼容调用方）。
 func (s *LineStore) ListSpawnedFromJournal(ctx context.Context, ref *dagv1.EntityRef) ([]*dagv1.EntityRef, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -346,13 +438,14 @@ func (s *LineStore) ListSpawnedFromJournal(ctx context.Context, ref *dagv1.Entit
 			continue
 		}
 		if len(entry.SpawnedRefs) > 0 {
-			out := make([]*dagv1.EntityRef, len(entry.SpawnedRefs))
-			copy(out, entry.SpawnedRefs)
-			return out, nil
+			return cloneRefs(entry.SpawnedRefs), nil
 		}
 		if entry.SpawnedRef != nil {
 			return []*dagv1.EntityRef{entry.SpawnedRef}, nil
 		}
+	}
+	if len(rec.spawnedRefs) > 0 {
+		return cloneRefs(rec.spawnedRefs), nil
 	}
 	return nil, nil
 }
@@ -408,9 +501,14 @@ func (s *LineStore) AdvanceInstanceNode(ctx context.Context, ref *dagv1.EntityRe
 	if err != nil {
 		return err
 	}
+	prev := rec.instance.Status
 	rec.instance.CurrentNodeId = nodeID
 	rec.instance.Status = status
 	rec.instance.UpdatedAt = timestamppb.Now()
+	if status != dagv1.InstanceStatus_INSTANCE_STATUS_WAITING {
+		rec.waiting = nil
+	}
+	s.reindexStatusLocked(ref.EntityId, prev, status, rec.waiting)
 	return nil
 }
 
@@ -421,9 +519,96 @@ func (s *LineStore) UpdateInstanceStatus(ref *dagv1.EntityRef, status dagv1.Inst
 	if err != nil {
 		return err
 	}
+	prev := rec.instance.Status
 	rec.instance.Status = status
 	rec.instance.UpdatedAt = timestamppb.Now()
+	if status != dagv1.InstanceStatus_INSTANCE_STATUS_WAITING {
+		rec.waiting = nil
+	}
+	s.reindexStatusLocked(ref.EntityId, prev, status, rec.waiting)
 	return nil
+}
+
+// ForgetInstance 移除终态实体及其附属数据；禁止 Forget 时返回 ErrForgetDenied。
+// cascadeChildren 为 true 时，对已终态且可 Forget 的直接孩子级联删除。
+func (s *LineStore) ForgetInstance(ctx context.Context, ref *dagv1.EntityRef) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.forgetInstanceLocked(ref, true)
+}
+
+func (s *LineStore) forgetInstanceLocked(ref *dagv1.EntityRef, cascadeChildren bool) error {
+	if s.closed {
+		return dag.ErrStoreClosed
+	}
+	rec, err := s.getRecordLocked(ref)
+	if err != nil {
+		return err
+	}
+	if !isForgettableStatus(rec.instance.Status) {
+		return dag.NewDAGError("ForgetInstance", ref, dag.ErrForgetDenied)
+	}
+	if s.referencedByActiveParentLocked(ref.EntityId) {
+		return dag.NewDAGError("ForgetInstance", ref, dag.ErrForgetDenied)
+	}
+
+	entityID := ref.EntityId
+	var childIDs []string
+	if cascadeChildren {
+		for _, child := range rec.spawnedRefs {
+			if child != nil && child.EntityId != "" {
+				childIDs = append(childIDs, child.EntityId)
+			}
+		}
+		for id, childRec := range s.instances {
+			if childRec.instance.Parent != nil && childRec.instance.Parent.EntityId == entityID {
+				childIDs = append(childIDs, id)
+			}
+		}
+	}
+
+	s.deleteEntityLocked(entityID)
+
+	seen := map[string]struct{}{}
+	for _, childID := range childIDs {
+		if _, ok := seen[childID]; ok {
+			continue
+		}
+		seen[childID] = struct{}{}
+		childRec, ok := s.instances[childID]
+		if !ok {
+			continue
+		}
+		if !isForgettableStatus(childRec.instance.Status) {
+			continue
+		}
+		_ = s.forgetInstanceLocked(&dagv1.EntityRef{EntityId: childID}, true)
+	}
+	return nil
+}
+
+func (s *LineStore) deleteEntityLocked(entityID string) {
+	delete(s.instances, entityID)
+	delete(s.runnableIndex, entityID)
+	delete(s.waitingIndex, entityID)
+	delete(s.signals, entityID)
+	for k, rec := range s.executions {
+		if rec != nil && rec.EntityId == entityID {
+			delete(s.executions, k)
+		}
+	}
+}
+
+func (s *LineStore) referencedByActiveParentLocked(childID string) bool {
+	child, ok := s.instances[childID]
+	if !ok || child.instance.Parent == nil {
+		return false
+	}
+	parent, ok := s.instances[child.instance.Parent.EntityId]
+	if !ok {
+		return false
+	}
+	return !isTerminalStatus(parent.instance.Status)
 }
 
 func (s *LineStore) Close() error {
@@ -446,6 +631,59 @@ func (s *LineStore) getRecord(ref *dagv1.EntityRef) (*instanceRecord, error) {
 
 func (s *LineStore) getRecordLocked(ref *dagv1.EntityRef) (*instanceRecord, error) {
 	return s.getRecord(ref)
+}
+
+func (s *LineStore) indexStatusLocked(entityID string, status dagv1.InstanceStatus, waiting *dag.WaitingInstance) {
+	delete(s.runnableIndex, entityID)
+	delete(s.waitingIndex, entityID)
+	switch status {
+	case dagv1.InstanceStatus_INSTANCE_STATUS_RUNNING, dagv1.InstanceStatus_INSTANCE_STATUS_COMPENSATING:
+		s.runnableIndex[entityID] = &dagv1.EntityRef{EntityId: entityID}
+	case dagv1.InstanceStatus_INSTANCE_STATUS_WAITING:
+		if waiting != nil {
+			s.waitingIndex[entityID] = waiting
+		}
+	}
+}
+
+func (s *LineStore) reindexStatusLocked(entityID string, prev, next dagv1.InstanceStatus, waiting *dag.WaitingInstance) {
+	_ = prev
+	s.indexStatusLocked(entityID, next, waiting)
+}
+
+func committedKey(idempotencyKey string, kind dagv1.JournalKind) string {
+	return fmt.Sprintf("%s\x00%d", idempotencyKey, int32(kind))
+}
+
+func cloneRefs(refs []*dagv1.EntityRef) []*dagv1.EntityRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]*dagv1.EntityRef, len(refs))
+	for i, r := range refs {
+		if r == nil {
+			continue
+		}
+		cp := *r
+		out[i] = &cp
+	}
+	return out
+}
+
+func isTerminalStatus(status dagv1.InstanceStatus) bool {
+	switch status {
+	case dagv1.InstanceStatus_INSTANCE_STATUS_COMPLETED,
+		dagv1.InstanceStatus_INSTANCE_STATUS_FAILED,
+		dagv1.InstanceStatus_INSTANCE_STATUS_COMPENSATED,
+		dagv1.InstanceStatus_INSTANCE_STATUS_CANCELLED:
+		return true
+	default:
+		return false
+	}
+}
+
+func isForgettableStatus(status dagv1.InstanceStatus) bool {
+	return isTerminalStatus(status)
 }
 
 func cloneInstance(inst *dagv1.EntityInstance) *dagv1.EntityInstance {

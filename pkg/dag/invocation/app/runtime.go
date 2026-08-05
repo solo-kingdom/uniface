@@ -27,6 +27,7 @@ type LifecycleHook func(LifecycleEvent)
 // Runtime 请求式 DAG 应用封装，持有独立 memory.Runtime 与图加载上下文。
 type Runtime struct {
 	rt       *invocationmemory.Runtime
+	memOpts  []invocationmemory.Option
 	graphDir string
 	loadOpts loader.Options
 	mu       sync.RWMutex
@@ -93,14 +94,30 @@ func WithLoaderDefaults(entityType, schemaVersion string) Option {
 	}
 }
 
+// WithMemoryOptions 透传底层 memory.Runtime / Engine 构造选项，避免被默认装配覆盖丢失。
+func WithMemoryOptions(memOpts ...invocationmemory.Option) Option {
+	return func(r *Runtime) {
+		r.memOpts = append(r.memOpts, memOpts...)
+	}
+}
+
+// WithEngineOptions 透传 dag.Option 至底层 Engine（如 EnableJournal、DrainMaxHops）。
+func WithEngineOptions(opts ...dag.Option) Option {
+	return func(r *Runtime) {
+		r.memOpts = append(r.memOpts, invocationmemory.WithEngineOptions(opts...))
+	}
+}
+
 // New 创建独立请求式 Runtime，不使用包级全局状态。
 func New(opts ...Option) *Runtime {
 	rt := &Runtime{
-		rt:     invocationmemory.New(),
 		loaded: map[string]string{},
 	}
 	for _, opt := range opts {
 		opt(rt)
+	}
+	if rt.rt == nil {
+		rt.rt = invocationmemory.New(rt.memOpts...)
 	}
 	return rt
 }
@@ -108,8 +125,9 @@ func New(opts ...Option) *Runtime {
 // NewWithMemory 创建 Runtime 并传入 memory.Runtime 构造选项。
 func NewWithMemory(memOpts ...invocationmemory.Option) *Runtime {
 	return &Runtime{
-		rt:     invocationmemory.New(memOpts...),
-		loaded: map[string]string{},
+		rt:      invocationmemory.New(memOpts...),
+		memOpts: memOpts,
+		loaded:  map[string]string{},
 	}
 }
 
