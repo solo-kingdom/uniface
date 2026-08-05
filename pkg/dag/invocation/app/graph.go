@@ -61,6 +61,11 @@ func (r *Runtime) loadGraphBytes(sourcePath string, data []byte) (*dagv1.GraphSp
 		}
 	}
 	r.recordLoaded(res.Spec.Version.GraphId, sourcePath)
+	r.publishLifecycle(LifecycleEvent{
+		Name:      "graph.loaded",
+		GraphID:   res.Spec.Version.GraphId,
+		GraphPath: sourcePath,
+	})
 	return res.Spec, nil
 }
 

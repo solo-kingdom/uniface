@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"log"
 	"sync"
 
 	dagv1 "github.com/solo-kingdom/uniface/api/dag/v1"
@@ -9,6 +10,19 @@ import (
 	"github.com/solo-kingdom/uniface/pkg/dag/invocation/loader"
 	invocationmemory "github.com/solo-kingdom/uniface/pkg/dag/invocation/memory"
 )
+
+// LifecycleEvent 描述 App 装配过程中的一个成功生命周期事件。
+type LifecycleEvent struct {
+	Name          string
+	EntityType    string
+	SchemaVersion string
+	UnitID        string
+	GraphID       string
+	GraphPath     string
+}
+
+// LifecycleHook 接收一个生命周期事件。
+type LifecycleHook func(LifecycleEvent)
 
 // Runtime 请求式 DAG 应用封装，持有独立 memory.Runtime 与图加载上下文。
 type Runtime struct {
@@ -20,6 +34,7 @@ type Runtime struct {
 
 	entityType    string
 	schemaVersion string
+	hooks         []LifecycleHook
 }
 
 // Option 修改 Runtime/App 配置。
@@ -33,6 +48,34 @@ func WithEntityType(entityType string) Option {
 // WithSchemaVersion 设置 App 注册的 schema version。
 func WithSchemaVersion(schemaVersion string) Option {
 	return func(r *Runtime) { r.schemaVersion = schemaVersion }
+}
+
+// WithLifecycleHook 添加一个生命周期事件观察器。
+func WithLifecycleHook(hook LifecycleHook) Option {
+	return func(r *Runtime) {
+		if hook != nil {
+			r.hooks = append(r.hooks, hook)
+		}
+	}
+}
+
+// WithDebugLogger 将生命周期事件输出为中文调试日志。
+func WithDebugLogger(logger *log.Logger) Option {
+	return func(r *Runtime) {
+		if logger == nil {
+			return
+		}
+		r.hooks = append(r.hooks, func(event LifecycleEvent) {
+			switch event.Name {
+			case "app.created":
+				logger.Printf("事件=App已创建 实体类型=%q schema版本=%q", event.EntityType, event.SchemaVersion)
+			case "compute_unit.registered":
+				logger.Printf("事件=Compute单元已注册 单元=%q", event.UnitID)
+			case "graph.loaded":
+				logger.Printf("事件=DAG图已加载 图ID=%q 图文件=%q", event.GraphID, event.GraphPath)
+			}
+		})
+	}
 }
 
 // WithGraphDir 设置按 graph ID 加载图时使用的目录。
@@ -92,6 +135,18 @@ func (r *Runtime) recordLoaded(graphID, path string) {
 	r.mu.Lock()
 	r.loaded[graphID] = path
 	r.mu.Unlock()
+}
+
+// publishLifecycle 安全地通知所有生命周期观察器；观察器 panic 不影响业务装配。
+func (r *Runtime) publishLifecycle(event LifecycleEvent) {
+	for _, hook := range r.hooks {
+		func() {
+			defer func() {
+				_ = recover()
+			}()
+			hook(event)
+		}()
+	}
 }
 
 // Close 关闭运行时。

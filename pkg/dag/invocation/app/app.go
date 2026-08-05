@@ -43,11 +43,17 @@ func NewApp[T any](codec Codec[T], opts ...Option) (*App[T], error) {
 		_ = rt.Close()
 		return nil, fmt.Errorf("app: register entity type: %w", err)
 	}
-	return &App[T]{
+	a := &App[T]{
 		Runtime: rt,
 		codec:   codec,
 		typeKey: &dagv1.EntityTypeKey{EntityType: entityType, PayloadSchemaVersion: schemaVersion},
-	}, nil
+	}
+	rt.publishLifecycle(LifecycleEvent{
+		Name:          "app.created",
+		EntityType:    entityType,
+		SchemaVersion: schemaVersion,
+	})
+	return a, nil
 }
 
 // TypeKey 返回应用绑定的实体类型键。
@@ -59,6 +65,10 @@ func (a *App[T]) RegisterUnit(unit Unit[T]) error {
 		_ = a.Runtime.Close()
 		return err
 	}
+	a.publishLifecycle(LifecycleEvent{
+		Name:   "compute_unit.registered",
+		UnitID: unit.ID,
+	})
 	return nil
 }
 

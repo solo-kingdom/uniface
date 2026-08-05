@@ -217,6 +217,79 @@ func TestNewStringHandlerDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+type registerServer struct {
+	handleCalls int
+}
+
+func (s *registerServer) Handle(rpcserver.Route, rpcserver.Handler) error {
+	s.handleCalls++
+	return nil
+}
+
+func (s *registerServer) Start(context.Context) error    { return nil }
+func (s *registerServer) Shutdown(context.Context) error { return nil }
+func (s *registerServer) Close() error                   { return nil }
+
+func TestRegister(t *testing.T) {
+	a := newEchoApp(t, "success")
+	defer a.Close()
+
+	server := &registerServer{}
+	err := dagbridge.Register(server, rpcserver.Route{Method: "POST", Path: "/echo"}, dagbridge.HandlerConfig[string]{
+		App:       a,
+		GraphID:   "echo",
+		Decode:    func(*rpcserver.Request) (string, error) { return "", nil },
+		EntityID:  func(*rpcserver.Request) (string, error) { return "request-1", nil },
+		MapResult: func(*app.Result[string]) *rpcserver.Response { return &rpcserver.Response{} },
+		MapError:  func(error) *rpcserver.Response { return &rpcserver.Response{} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.handleCalls != 1 {
+		t.Fatalf("Handle calls = %d, want 1", server.handleCalls)
+	}
+}
+
+func TestRegisterInvalidConfigDoesNotRegister(t *testing.T) {
+	a := newEchoApp(t, "success")
+	defer a.Close()
+
+	server := &registerServer{}
+	err := dagbridge.Register(server, rpcserver.Route{}, dagbridge.HandlerConfig[string]{
+		App:      a,
+		GraphID:  "echo",
+		EntityID: func(*rpcserver.Request) (string, error) { return "request-1", nil },
+		MapResult: func(*app.Result[string]) *rpcserver.Response {
+			return &rpcserver.Response{}
+		},
+		MapError: func(error) *rpcserver.Response { return &rpcserver.Response{} },
+	})
+	if err == nil {
+		t.Fatal("expected invalid Decode error")
+	}
+	if server.handleCalls != 0 {
+		t.Fatalf("Handle calls = %d, want 0", server.handleCalls)
+	}
+}
+
+func TestRegisterString(t *testing.T) {
+	a := newEchoApp(t, "success")
+	defer a.Close()
+
+	server := &registerServer{}
+	err := dagbridge.RegisterString(server, rpcserver.Route{Method: "POST", Path: "/echo"}, a, "echo",
+		dagbridge.StringHandlerConfig{
+			EntityID: func(*rpcserver.Request) (string, error) { return "request-1", nil },
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.handleCalls != 1 {
+		t.Fatalf("Handle calls = %d, want 1", server.handleCalls)
+	}
+}
+
 func newEchoApp(t *testing.T, outcome string) *app.App[string] {
 	t.Helper()
 	dir := t.TempDir()

@@ -10,12 +10,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/solo-kingdom/uniface/pkg/dag/invocation/httpapp"
 	rpcserver "github.com/solo-kingdom/uniface/pkg/rpc/server"
 )
 
 type recordingServer struct {
 	route   rpcserver.Route
 	handler rpcserver.Handler
+	closes  int
 }
 
 func (s *recordingServer) Handle(route rpcserver.Route, handler rpcserver.Handler) error {
@@ -26,7 +28,7 @@ func (s *recordingServer) Handle(route rpcserver.Route, handler rpcserver.Handle
 
 func (s *recordingServer) Start(context.Context) error    { return nil }
 func (s *recordingServer) Shutdown(context.Context) error { return nil }
-func (s *recordingServer) Close() error                   { return nil }
+func (s *recordingServer) Close() error                   { s.closes++; return nil }
 
 func TestUnits(t *testing.T) {
 	hello, err := helloFunc(context.Background(), "hello")
@@ -55,10 +57,13 @@ func TestEchoGraphAndHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newApp: %v", err)
 	}
-	defer sa.Close()
 
 	srv := &recordingServer{}
-	if err := registerEchoRoute(srv, sa, logger); err != nil {
+	service, err := httpapp.New(sa, srv)
+	if err != nil {
+		t.Fatalf("创建 DAG HTTP 应用: %v", err)
+	}
+	if err := registerEchoRoute(service, sa, logger); err != nil {
 		t.Fatalf("registerEchoRoute: %v", err)
 	}
 	if srv.route != (rpcserver.Route{Method: http.MethodPost, Path: "/echo"}) {
@@ -78,6 +83,12 @@ func TestEchoGraphAndHandler(t *testing.T) {
 	}
 	if got, want := string(resp.Body), "echo:hello, hello"; got != want {
 		t.Fatalf("响应 = %q, want %q", got, want)
+	}
+	if err := service.Close(); err != nil {
+		t.Fatalf("关闭 DAG HTTP 应用: %v", err)
+	}
+	if srv.closes != 1 {
+		t.Fatalf("Server close calls = %d, want 1", srv.closes)
 	}
 }
 

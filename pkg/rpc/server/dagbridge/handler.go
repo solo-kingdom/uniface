@@ -30,6 +30,18 @@ type HandlerConfig[T any] struct {
 	MapError  ErrorMapper
 }
 
+// Register 创建并注册一个同步 DAG handler。
+func Register[T any](server rpcserver.Server, route rpcserver.Route, config HandlerConfig[T]) error {
+	if server == nil {
+		return errors.New("dagbridge: Server must not be nil")
+	}
+	handler, err := NewHandler(config)
+	if err != nil {
+		return err
+	}
+	return server.Handle(route, handler)
+}
+
 // NewHandler 创建一次 Invoke 的同步 DAG handler，但不注册路由。
 func NewHandler[T any](config HandlerConfig[T]) (rpcserver.Handler, error) {
 	if config.App == nil {
@@ -76,6 +88,24 @@ type StringHandlerConfig struct {
 	EntityID  EntityIDGen
 	MapResult ResultMapper[string]
 	MapError  ErrorMapper
+}
+
+// RegisterString 创建并注册一个以请求 body 为 string 输入的同步 DAG handler。
+func RegisterString(
+	server rpcserver.Server,
+	route rpcserver.Route,
+	a *app.App[string],
+	graphID string,
+	config StringHandlerConfig,
+) error {
+	if server == nil {
+		return errors.New("dagbridge: Server must not be nil")
+	}
+	handler, err := NewStringHandler(a, graphID, config)
+	if err != nil {
+		return err
+	}
+	return server.Handle(route, handler)
 }
 
 // NewStringHandler 创建以请求 body 为 string 输入的同步 DAG handler。
