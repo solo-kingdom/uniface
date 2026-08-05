@@ -1,0 +1,19 @@
+graph_id: echo
+version: v1
+entity_type: daghttp.Generic
+schema_version: v1
+entry: hello
+nodes:
+  hello:
+    kind: compute
+    unit: daghttp.hello
+    transitions:
+      - target: echo
+  echo:
+    kind: compute
+    unit: daghttp.echo
+    transitions:
+      - target: done
+  done:
+    kind: terminal
+    outcome: success

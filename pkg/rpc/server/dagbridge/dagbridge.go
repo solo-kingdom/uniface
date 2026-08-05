@@ -7,7 +7,7 @@ import (
 	rpcserver "github.com/solo-kingdom/uniface/pkg/rpc/server"
 )
 
-// ResponseForTerminalResult 把 *app.StringCallResult 终态映射到统一 rpcserver.Response。
+// ResponseForTerminalResult 把 *app.Result[string] 终态映射到统一 rpcserver.Response。
 //
 //   - IsCompleted() → 200 + Value
 //   - IsWaiting() → 500（同步调用上下文不应进入 WAITING；映射为错误响应）
@@ -15,7 +15,7 @@ import (
 //   - r == nil → 500 + "nil dag result"，不 panic
 //
 // 函数为纯函数：无包级状态、无 I/O，不得发起新的 DAG 调用，不得修改 r。
-func ResponseForTerminalResult(r *app.StringCallResult) *rpcserver.Response {
+func ResponseForTerminalResult(r *app.Result[string]) *rpcserver.Response {
 	if r == nil {
 		return &rpcserver.Response{
 			StatusCode: 500,

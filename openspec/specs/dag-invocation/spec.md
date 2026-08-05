@@ -116,19 +116,15 @@ TBD - created by archiving change refine-dag-abstraction-layers. Update Purpose 
 
 ### Requirement: 类型化请求调用辅助
 
-系统 SHALL 为请求式 DAG 调用提供类型化 payload 便捷辅助。辅助 SHALL 复用现有 protobuf `Any` codec 能力，并至少覆盖 protobuf message 与 string payload 的编码、解码和终态 payload 读取。
+系统 SHALL 为请求式 DAG 调用提供类型化 payload 辅助。`app.App[T]` SHALL 通过调用方提供的
+`Codec[T]` 复用 protobuf `Any` codec 能力；底层 `Runtime` 与 `invocation.Invoker` SHALL 保持
+类型无关，继续可被需要异构 payload 或复杂生命周期的调用方直接使用。
 
-#### Scenario: string payload 请求调用
+#### Scenario: codec 驱动的请求调用
 
-- **WHEN** 调用方传入 graph ID、entity ID 与 string payload 发起请求式调用
-- **THEN** 系统将 string 编码为 `google.protobuf.StringValue` payload 并调用底层 Invoker
-- **AND** 当实例排空至 `COMPLETED` 且终态 snapshot 可解码为 string 时返回该 string
-
-#### Scenario: protobuf message 请求调用
-
-- **WHEN** 调用方传入 protobuf message 作为初始 payload 并提供目标输出 message
-- **THEN** 系统将输入编码为 `anypb.Any`
-- **AND** 调用完成后将终态 snapshot payload 解码到目标输出 message
+- **WHEN** 调用方使用 `App[T]` 传入 graph ID、entity ID 与 `T` payload 发起请求式调用
+- **THEN** 系统 SHALL 通过绑定的 Codec 将输入编码为 payload 并调用底层 Invoker
+- **AND** 当实例排空至 `COMPLETED` 且终态 snapshot 可解码时返回 `T` 值
 
 #### Scenario: 失败终态保留结果
 
@@ -144,19 +140,22 @@ TBD - created by archiving change refine-dag-abstraction-layers. Update Purpose 
 
 ### Requirement: 简化注册与图加载辅助
 
-系统 SHALL 提供上层注册与图加载辅助，降低请求式调用场景中注册实体类型、Go ComputeUnit、ComputeUnitDef 与 graph 文件的样板代码。公共 Loader 的“只解析文档、不绑定文件定位”契约 SHALL 保持不变。
+系统 SHALL 提供上层注册与图加载辅助，降低请求式调用场景中注册实体类型、Go ComputeUnit、
+ComputeUnitDef 与 graph 文件的样板代码。`App[T]` SHALL 使用绑定 Codec 的 type URL 注册实体类型，
+并将 `T → T` 函数适配为 compute unit；公共 Loader 的“只解析文档、不绑定文件定位”契约 SHALL
+保持不变。
 
-#### Scenario: 注册 string 实体类型
+#### Scenario: 注册 codec 实体类型
 
-- **WHEN** 调用方通过轻量封装注册 string 实体类型并提供 entity type 与 schema version
-- **THEN** 系统注册对应 `EntityTypeRegistration`
-- **AND** payload type URL 为 `type.googleapis.com/google.protobuf.StringValue`
+- **WHEN** 调用方使用 `NewApp[T]` 提供 Codec、entity type 与 schema version
+- **THEN** 系统 SHALL 注册对应 `EntityTypeRegistration`
+- **AND** payload type URL SHALL 来自该 Codec
 
-#### Scenario: 注册函数式 string compute unit
+#### Scenario: 注册函数式 compute unit
 
-- **WHEN** 调用方注册一个以 string 为输入并产出 string 的函数式 compute unit
-- **THEN** 系统注册匹配的 `ComputeUnitDef`
-- **AND** 系统将该函数适配为 `dag.ComputeUnit` 实现
+- **WHEN** 调用方在 `App[T]` 注册一个以 `T` 为输入并产出 `T` 的函数式 compute unit
+- **THEN** 系统 SHALL 注册匹配的 `ComputeUnitDef`
+- **AND** 系统 SHALL 将该函数适配为 `dag.ComputeUnit` 实现
 
 #### Scenario: 按文件加载图
 
@@ -169,52 +168,6 @@ TBD - created by archiving change refine-dag-abstraction-layers. Update Purpose 
 - **WHEN** 调用方配置 graph 目录并按 graph ID 加载图
 - **THEN** 系统按上层约定定位图文件并完成加载注册
 - **AND** 公共 Loader 包本身 SHALL NOT 新增固定目录或文件名约定
-
-### Requirement: StringApp 类型化运行时门面
-
-`pkg/dag/invocation/app` SHALL 提供 `StringApp` 类型 —— 一个预注册 `google.protobuf.StringValue` 实体类型并封装 `EntityTypeKey` 的 `Runtime` 视图，**专门**服务于以 string 为唯一 payload 类型的"输入 payload、执行 graph、返回终态值"同步调用场景。
-
-`StringApp` SHALL 暴露下列方法（不暴露 `TypeKey`，调用方无需关心）：
-
-- `RegisterUnit(unitID string, fn StringFunc) error` —— 注册函数式 string compute unit；`unitID` 唯一；注册失败时 StringApp SHALL 自动 `Close` 底层 Runtime
-- `InvokeString(ctx context.Context, graphID, entityID, payload string) (*StringCallResult, error)` —— 类型化调用，隐藏 `TypeKey` 参数
-- `LoadGraphID(graphID string) (*dagv1.GraphSpec, error)` —— 透传底层 `Runtime.LoadGraphID`
-- `Close() error` —— 透传底层 `Runtime.Close`
-- `LoadedGraphs() map[string]string` —— 透传底层 `Runtime.LoadedGraphs`
-
-`NewStringApp(opts ...Option) (*StringApp, error)` SHALL 预注册 StringValue 实体类型（`entityType = "app.String"`，`schemaVersion = "v1"`，可被 Option 覆盖）；预注册失败时 SHALL 关闭底层 Runtime 并返回 error。
-
-`StringApp` SHALL NOT 替换 `app.Runtime` 的既有 API —— 两者并存；调用方可继续直接使用 `app.Runtime` 获得完整能力。`StringApp` SHALL NOT 自动注册任何业务计算单元、graph 或 fixture。
-
-#### Scenario: 构造与注册单元
-
-- **WHEN** 调用 `NewStringApp()` 获得 `StringApp` 后，依次调用 `RegisterUnit("lab.hello", helloFunc)` 与 `RegisterUnit("lab.echo", echoFunc)`
-- **THEN** 两次 `RegisterUnit` 均返回 nil
-- **AND** StringApp 内部 Runtime 已注册对应 `EntityTypeRegistration`（`type.googleapis.com/google.protobuf.StringValue`）与两条 `ComputeUnitDef`
-
-#### Scenario: 注册失败自动关闭
-
-- **WHEN** `RegisterUnit` 因 `unitID` 重复或底层 Engine 错误返回 error
-- **THEN** StringApp SHALL 已在返回 error 前 `Close` 底层 Runtime
-- **AND** 后续 `InvokeString` / `Close` 调用 SHALL 返回"`runtime closed`"类错误而非 panic
-
-#### Scenario: InvokeString 隐藏 TypeKey
-
-- **WHEN** 调用 `InvokeString(ctx, "echo", "e1", "hello")` 加载了 graph_id="echo" 的图
-- **THEN** 调用方不需要提供 `TypeKey`
-- **AND** 内部自动以 StringApp 绑定的 `EntityTypeKey` 构造 `StringCall` 并委托 `Runtime.InvokeString`
-
-#### Scenario: 与 app.Runtime 并存
-
-- **WHEN** 业务方使用既有 `app.Runtime` 直接调用 `InvokeString` 传 `StringCall{TypeKey: ...}` 的代码
-- **THEN** 行为与本次变更前保持一致
-- **AND** StringApp 不影响 `app.Runtime` 的内部状态
-
-#### Scenario: 不内置业务单元
-
-- **WHEN** 调用 `NewStringApp()` 不调用任何 `RegisterUnit`
-- **THEN** 返回的 StringApp 内部 Runtime 不包含 `lab.hello` / `lab.echo` / 任何 `lab.*` 命名空间下的单元
-- **AND** 加载任何引用这些单元的 graph 会得到"`unit not registered`"错误
 
 ### Requirement: 实体 ID 生成器
 

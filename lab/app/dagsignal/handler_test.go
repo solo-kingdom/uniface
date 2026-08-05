@@ -16,16 +16,18 @@ import (
 	rpcserver "github.com/solo-kingdom/uniface/pkg/rpc/server"
 )
 
-// setupService 构造一个加载了 approval fixture 的 StringApp 与 Service。
+// setupService 构造一个加载了 approval fixture 的 App[string] 与 Service。
 // dagsignal 无 COMPUTE unit（演示焦点为 WAIT + signal），故不注册任何 unit。
-func setupService(t *testing.T, graphID string) (*app.StringApp, *Service) {
+func setupService(t *testing.T, graphID string) (*app.App[string], *Service) {
 	t.Helper()
-	sa, err := app.NewStringApp(
+	sa, err := app.NewApp[string](app.StringCodec{},
 		app.WithGraphDir(filepath.Join("fixtures", "graphs")),
+		app.WithEntityType("lab.Generic"),
+		app.WithSchemaVersion("v1"),
 		app.WithLoaderDefaults("lab.Generic", "v1"),
 	)
 	if err != nil {
-		t.Fatalf("NewStringApp: %v", err)
+		t.Fatalf("NewApp: %v", err)
 	}
 	if _, err := sa.LoadGraphID("approval"); err != nil {
 		_ = sa.Close()
@@ -218,11 +220,11 @@ func TestStatus_ContainsDomain(t *testing.T) {
 	}
 }
 
-// TestHandler_NotUsesInvokeString 确认 handler 源码不调 InvokeString 与
+// TestHandler_UsesEngineOnly 确认 handler 源码不调用同步入口与
 // dagbridge.ResponseForTerminalResult（异步应用的核心约束）。
 //
 // 使用 AST 扫描调用表达式（而非朴素字符串匹配），避免误伤解释性注释。
-func TestHandler_NotUsesInvokeString(t *testing.T) {
+func TestHandler_UsesEngineOnly(t *testing.T) {
 	t.Helper()
 	src, err := os.ReadFile("handler.go")
 	if err != nil {
@@ -234,8 +236,8 @@ func TestHandler_NotUsesInvokeString(t *testing.T) {
 		t.Fatalf("parse handler.go: %v", err)
 	}
 	forbidden := map[string]string{
-		// 异步应用 SHALL NOT 调用同步入口 InvokeString（见 spec）。
-		"InvokeString": "StringApp.InvokeString（异步应用应走底层 Engine API）",
+		// 异步应用 SHALL NOT 调用同步入口（见 spec）。
+		"Invoke": "App[string].Invoke（异步应用应走底层 Engine API）",
 		// SHALL NOT 复用 dagbridge 同步映射（WAITING→500 语义冲突）。
 		"ResponseForTerminalResult": "dagbridge.ResponseForTerminalResult",
 	}

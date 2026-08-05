@@ -1,4 +1,4 @@
-// Package dagbridge 把 app.StringCallResult 终态映射到 rpcserver.Response，
+// Package dagbridge 把 app.Result[string] 终态映射到 rpcserver.Response，
 // 为「DAG 同步调用 → HTTP 响应」提供统一、无传输依赖的翻译层。
 //
 // 依赖边界：

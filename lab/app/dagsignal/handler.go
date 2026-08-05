@@ -2,8 +2,8 @@
 // 演示：POST /start 让实例停在 WAITING，POST /signal/{entityID} 投递信号推进到
 // 终态，GET /instances/{entityID} 查询状态。
 //
-// 与 daghttp（同步 InvokeString 一次性排空）不同，本包演示异步生命周期：handler
-// 不调 StringApp.InvokeString，而是经 sa.Runtime.Memory().Engine() 走底层 Engine API
+// 与同步 Invoke 一次性排空的调用方式不同，本包演示异步生命周期：handler
+// 不调用同步入口，而是经 App[string].Memory().Engine() 走底层 Engine API
 // （StartInstance / DeliverSignal / DrainInstance / GetInstance）。参见
 // pkg/dag/invocation/app/doc.go 关于「异步场景应使用底层 API」的说明。
 //
@@ -23,7 +23,6 @@ import (
 	dagv1 "github.com/solo-kingdom/uniface/api/dag/v1"
 	"github.com/solo-kingdom/uniface/lab/internal/web/api"
 	"github.com/solo-kingdom/uniface/pkg/dag"
-	"github.com/solo-kingdom/uniface/pkg/dag/invocation"
 	"github.com/solo-kingdom/uniface/pkg/dag/invocation/app"
 	rpcserver "github.com/solo-kingdom/uniface/pkg/rpc/server"
 )
@@ -33,29 +32,28 @@ const defaultSignalName = "approval"
 
 // Service 演示「HTTP 请求 → 实例停在 WAITING → signal 推进到终态」的异步编排。
 //
-// Service 持有底层 dag.Engine（经 sa.Runtime.Memory().Engine() 取得）与 typeKey
-// （经 sa.TypeKey() 取得），不持有 *app.StringApp 句柄——装配完即只用 Engine。
+// Service 持有底层 dag.Engine（经 sa.Memory().Engine() 取得）与 typeKey
+// （经 sa.TypeKey() 取得），不持有 *app.App[string] 句柄——装配完即只用 Engine。
 type Service struct {
 	engine  dag.Engine
 	typeKey *dagv1.EntityTypeKey
 	graphID string
 	rec     *api.OpRecorder
 	idGen   *app.EntityIDGen
-	// loadedGraphs 由 NewService 快照，用于 StatusInfo 上报而无需反向依赖 StringApp。
+	// loadedGraphs 由 NewService 快照，用于 StatusInfo 上报而无需反向依赖 App。
 	loadedGraphs map[string]string
 }
 
 // NewService 创建 dagsignal 服务。graphID 为空时使用 "approval"。
 //
 // 装配流程：经 rt.Runtime.Memory().Engine() 取底层 Engine，经 rt.TypeKey() 取
-// EntityTypeKey，经 rt.NewEntityIDGen("signal") 取 entity ID 生成器（前缀 "signal"
-// 与 daghttp 的 "http" 前缀平行）。
-func NewService(rt *app.StringApp, graphID string) *Service {
+// EntityTypeKey，经 rt.NewEntityIDGen("signal") 取 entity ID 生成器。
+func NewService(rt *app.App[string], graphID string) *Service {
 	if graphID == "" {
 		graphID = defaultGraphID
 	}
 	return &Service{
-		engine:       rt.Runtime.Memory().Engine(),
+		engine:       rt.Memory().Engine(),
 		typeKey:      rt.TypeKey(),
 		graphID:      graphID,
 		rec:          api.NewOpRecorder(50),
@@ -116,7 +114,7 @@ func (s *Service) startAndDrain(ctx context.Context, entityID, payload string) (
 		GraphPinPolicy: dagv1.GraphPinPolicy_GRAPH_PIN_ON_START,
 	}
 	if payload != "" {
-		initial, err := invocation.MarshalString(payload)
+		initial, err := (app.StringCodec{}).Encode(payload)
 		if err != nil {
 			return nil, err
 		}

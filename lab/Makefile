@@ -6,7 +6,7 @@ empty :=
 space := $(empty) $(empty)
 
 # 域注册表：module -> binary, compose profiles（空表示无外部中间件）
-MODULES := kv config lb queue dag ui daghttp dagsignal
+MODULES := kv config lb queue dag ui dagsignal
 
 MODULE_kv_BIN := lab-kv
 MODULE_kv_PROFILES := kv
@@ -27,10 +27,6 @@ MODULE_queue_PORT := 8084
 MODULE_dag_BIN := lab-dag
 MODULE_dag_PROFILES :=
 MODULE_dag_PORT := 8085
-
-MODULE_daghttp_BIN := lab-dag-http
-MODULE_daghttp_PROFILES :=
-MODULE_daghttp_PORT := 8086
 
 MODULE_dagsignal_BIN := lab-dag-signal
 MODULE_dagsignal_PROFILES :=

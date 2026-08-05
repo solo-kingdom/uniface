@@ -10,9 +10,6 @@ import (
 	invocationmemory "github.com/solo-kingdom/uniface/pkg/dag/invocation/memory"
 )
 
-// StringPayloadTypeURL 是 string payload 使用的 protobuf type URL。
-const StringPayloadTypeURL = "type.googleapis.com/google.protobuf.StringValue"
-
 // Runtime 请求式 DAG 应用封装，持有独立 memory.Runtime 与图加载上下文。
 type Runtime struct {
 	rt       *invocationmemory.Runtime
@@ -21,15 +18,22 @@ type Runtime struct {
 	mu       sync.RWMutex
 	loaded   map[string]string
 
-	// stringEntityType / stringSchemaVersion 由 StringApp 专用 Option 设置。
-	// 普通 *Runtime 不消费这两个字段；StringApp 在 NewStringApp 中读取后用于
-	// RegisterStringEntityType。空值表示使用 StringApp 自己的默认值。
-	stringEntityType    string
-	stringSchemaVersion string
+	entityType    string
+	schemaVersion string
 }
 
-// Option 修改 Runtime 配置。
+// Option 修改 Runtime/App 配置。
 type Option func(*Runtime)
+
+// WithEntityType 设置 App 注册的实体类型名。
+func WithEntityType(entityType string) Option {
+	return func(r *Runtime) { r.entityType = entityType }
+}
+
+// WithSchemaVersion 设置 App 注册的 schema version。
+func WithSchemaVersion(schemaVersion string) Option {
+	return func(r *Runtime) { r.schemaVersion = schemaVersion }
+}
 
 // WithGraphDir 设置按 graph ID 加载图时使用的目录。
 func WithGraphDir(dir string) Option {

@@ -31,8 +31,8 @@ type Status struct {
 
 // ResultSentinel 是类型化操作结果的最小接口：可派生 ok 字段与状态。
 //
-// 任何"同步 DAG 调用的结果"都应实现该接口（*app.StringCallResult / *app.CallResult
-// 隐式满足）；*app.StringCallResult 还额外实现 ResultSentinelWithErr。
+// 任何"同步 DAG 调用的结果"都应实现该接口（*app.Result[T] / *app.CallResult
+// 隐式满足）；*app.Result[T] 还额外实现 ResultSentinelWithErr。
 //
 // Status 返回 dagv1.InstanceStatus 枚举值，recorder 通过 enum.String() 转为可读名。
 type ResultSentinel interface {

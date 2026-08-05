@@ -9,12 +9,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// StringCall 描述一次 string payload 请求式调用。
-type StringCall struct {
+// Call 描述一次类型无关的底层请求式调用。
+type Call struct {
 	GraphID      string
 	GraphVersion string
 	EntityID     string
-	Payload      string
 	TypeKey      *dagv1.EntityTypeKey
 }
 
@@ -23,8 +22,8 @@ type MessageCall struct {
 	GraphID      string
 	GraphVersion string
 	EntityID     string
-	Input        proto.Message
 	TypeKey      *dagv1.EntityTypeKey
+	Input        proto.Message
 }
 
 // CallResult 封装底层 InvokeResult 的实例与 snapshot 信息。
@@ -64,41 +63,58 @@ func (r *CallResult) TerminalErr() error {
 	return invocation.TerminalError(r.Instance)
 }
 
-// StringCallResult 是 string payload 调用的结果；Value 仅在 COMPLETED 且解码成功时设置。
-type StringCallResult struct {
+// Result 是泛型 payload 调用的结果；Value 仅在 COMPLETED 且解码成功时设置。
+type Result[T any] struct {
 	CallResult
-	Value string
+	Value T
 }
 
 // Err 转发到底层 CallResult.TerminalErr()；COMPLETED / WAITING 等非失败状态返回 nil。
 // 提供为 ResultSentinelWithErr 接口（lab/internal/web/api 定义）的可选方法。
-func (r *StringCallResult) Err() error {
+func (r *Result[T]) Err() error {
 	if r == nil {
-		return errors.New("app: nil StringCallResult")
+		return errors.New("app: nil call result")
 	}
 	return r.CallResult.TerminalErr()
 }
 
-// InvokeString 发起 string payload 请求式调用，复用底层 Invoker 与 StringValue codec。
-//
-// Drain 错误透传；FAILED/COMPENSATED/CANCELLED 终态不填充 Value；WAITING 显式暴露且不继续等待。
-func (rt *Runtime) InvokeString(ctx context.Context, call *StringCall) (*StringCallResult, error) {
-	req, err := buildStringInvokeRequest(call)
-	if err != nil {
-		return nil, err
+// Invoke 发起同步的同质 payload 调用。
+func (a *App[T]) Invoke(ctx context.Context, graphID, entityID string, input T) (*Result[T], error) {
+	if a == nil || a.Runtime == nil {
+		return nil, errors.New("app: nil App")
 	}
-	raw, err := rt.rt.Invoker().Invoke(ctx, req)
-	cr := callResultFrom(raw)
-	result := &StringCallResult{CallResult: *cr}
+	if graphID == "" {
+		return nil, errors.New("app: graphID is required")
+	}
+	if entityID == "" {
+		return nil, errors.New("app: entityID is required")
+	}
+	req := &invocation.InvokeRequest{
+		Ref:            &dagv1.EntityRef{EntityId: entityID},
+		TypeKey:        a.typeKey,
+		GraphVersion:   &dagv1.GraphVersion{GraphId: graphID, Version: "v1"},
+		GraphPinPolicy: dagv1.GraphPinPolicy_GRAPH_PIN_ON_START,
+	}
+	if payload, err := a.codec.Encode(input); err != nil {
+		return nil, err
+	} else {
+		req.InitialPayload = payload
+	}
+	raw, err := a.Runtime.rt.Invoker().Invoke(ctx, req)
+	result := &Result[T]{CallResult: *callResultFrom(raw)}
 	if raw != nil && result.IsCompleted() && raw.Snapshot != nil {
-		result.Value, _ = invocation.UnmarshalString(raw.Snapshot)
+		value, decodeErr := a.codec.Decode(raw.Snapshot)
+		if decodeErr != nil {
+			return result, decodeErr
+		}
+		result.Value = value
 	}
 	return result, err
 }
 
 // InvokeMessage 发起 protobuf message 请求式调用，完成后将终态 payload 解码到 out。
 //
-// out 不可为 nil；仅在 COMPLETED 时尝试解码；失败终态与 WAITING 语义同 InvokeString。
+// out 不可为 nil；仅在 COMPLETED 时尝试解码；失败终态与 WAITING 语义同 Invoke。
 func (rt *Runtime) InvokeMessage(ctx context.Context, call *MessageCall, out proto.Message) (*CallResult, error) {
 	if out == nil {
 		return nil, errors.New("app: output message must not be nil")
@@ -115,36 +131,6 @@ func (rt *Runtime) InvokeMessage(ctx context.Context, call *MessageCall, out pro
 		}
 	}
 	return result, err
-}
-
-func buildStringInvokeRequest(call *StringCall) (*invocation.InvokeRequest, error) {
-	if call == nil || call.EntityID == "" {
-		return nil, errors.New("app: StringCall.EntityID is required")
-	}
-	if call.TypeKey == nil {
-		return nil, errors.New("app: StringCall.TypeKey is required")
-	}
-	if call.GraphID == "" {
-		return nil, errors.New("app: StringCall.GraphID is required")
-	}
-	version := call.GraphVersion
-	if version == "" {
-		version = "v1"
-	}
-	req := &invocation.InvokeRequest{
-		Ref:            &dagv1.EntityRef{EntityId: call.EntityID},
-		TypeKey:        call.TypeKey,
-		GraphVersion:   &dagv1.GraphVersion{GraphId: call.GraphID, Version: version},
-		GraphPinPolicy: dagv1.GraphPinPolicy_GRAPH_PIN_ON_START,
-	}
-	if call.Payload != "" {
-		payload, err := invocation.MarshalString(call.Payload)
-		if err != nil {
-			return nil, err
-		}
-		req.InitialPayload = payload
-	}
-	return req, nil
 }
 
 func buildMessageInvokeRequest(call *MessageCall) (*invocation.InvokeRequest, error) {
