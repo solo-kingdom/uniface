@@ -22,11 +22,14 @@ TBD - created by archiving change add-isolated-daghttp-example. Update Purpose a
 ### Requirement: 示例直接使用公共 DAG 与 RPC 能力
 
 `example/daghttp` SHALL 直接组合 `pkg/dag/invocation/app.App[string]`、`app.StringCodec`、公共 DAG
-graph loader、`pkg/rpc/server`、`pkg/rpc/server/http` 和 `pkg/rpc/server/dagbridge`。示例 SHALL 注册
-自身的 `daghttp.hello` 与 `daghttp.echo` `Unit[string]`，并从自身目录的 fixture 加载 graph。
+graph loader、`pkg/dag/invocation/httpapp`、`pkg/rpc/server`、`pkg/rpc/server/http` 和
+`pkg/rpc/server/dagbridge`。示例 SHALL 注册自身的 `daghttp.hello` 与 `daghttp.echo`
+`Unit[string]`，并从自身目录的 fixture 加载 graph。
 
-示例 SHALL NOT 定义用于重新包装这些公共能力的 `Runtime`、`Service`、`Config` 类型，或 `Serve`、
-`LoadConfig` 函数；示例 SHALL NOT 依赖 `lab/` 中的源码、配置、fixture 或包。
+示例 SHALL 使用 `DAGHTTPApp` 协调已装配 DAG App 与 RPC Server 的路由委托、启动和关闭；命令入口
+SHALL 保留参数解析、日志和进程信号处理。示例 SHALL NOT 定义用于重新包装这些公共能力的
+`Runtime`、`Service`、`Config` 类型，或 `Serve`、`LoadConfig` 函数；示例 SHALL NOT 依赖 `lab/`
+中的源码、配置、fixture 或包。
 
 #### Scenario: 同步终态通过公共 bridge 映射
 

@@ -11,7 +11,6 @@ import (
 	"syscall"
 
 	"github.com/solo-kingdom/uniface/pkg/dag/invocation/httpapp"
-	rpchttp "github.com/solo-kingdom/uniface/pkg/rpc/server/http"
 )
 
 const (
@@ -46,19 +45,9 @@ func main() {
 func runDAGHTTP(ctx context.Context, addr, graphDir string, logger *log.Logger) error {
 	logger.Printf("事件=DAGHTTP启动配置 图目录=%q 图ID=%q", graphDir, defaultGraphID)
 
-	// 步骤 1：创建业务 APP 实例，并装配本示例需要的 compute unit 与 DAG 图。
-	// 接入方在这里替换实体类型、图目录和业务单元，业务 APP 不与进程入口共享状态。
-	sa, err := newApp(graphDir, logger)
+	service, err := httpapp.BuildString(newDAGHTTPConfig(addr, graphDir, logger))
 	if err != nil {
-		return fmt.Errorf("装配 DAG: %w", err)
-	}
-
-	// 步骤 2：创建 HTTP Server。传输层只负责 HTTP 与统一 RPC 信封之间的适配。
-	srv := rpchttp.NewHTTPServer(addr)
-	service, err := httpapp.New(sa, srv)
-	if err != nil {
-		_ = sa.Close()
-		return fmt.Errorf("创建 DAG HTTP 应用: %w", err)
+		return fmt.Errorf("构建 DAG HTTP 应用: %w", err)
 	}
 	defer func() {
 		if err := service.Close(); err != nil {
@@ -68,12 +57,6 @@ func runDAGHTTP(ctx context.Context, addr, graphDir string, logger *log.Logger) 
 		logger.Print("事件=服务资源已关闭")
 	}()
 
-	// 步骤 3：注册业务路由，将 HTTP 请求映射为一次同步 DAG 调用。
-	if err := registerEchoRoute(service, sa, logger); err != nil {
-		return fmt.Errorf("注册 echo 路由: %w", err)
-	}
-
-	// 步骤 4：开始监听；ctx 取消时 Server 会停止接收新请求并优雅排空。
 	logger.Printf("事件=DAGHTTP服务已启动 监听地址=%q 路由=%q", addr, "POST /echo")
 	if err := service.Run(ctx); err != nil {
 		return fmt.Errorf("启动 HTTP 服务: %w", err)

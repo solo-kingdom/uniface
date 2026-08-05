@@ -18,11 +18,16 @@ type EntityIDGen struct {
 }
 
 // NewEntityIDGen 创建以 prefix 为命名前缀的生成器；prefix 为空时使用 "dag"。
-func (r *Runtime) NewEntityIDGen(prefix string) *EntityIDGen {
+func NewEntityIDGen(prefix string) *EntityIDGen {
 	if prefix == "" {
 		prefix = defaultEntityIDPrefix
 	}
 	return &EntityIDGen{prefix: prefix}
+}
+
+// NewEntityIDGen 创建以 prefix 为命名前缀的独立生成器。
+func (r *Runtime) NewEntityIDGen(prefix string) *EntityIDGen {
+	return NewEntityIDGen(prefix)
 }
 
 // Next 返回 "<prefix>-<n>" 格式字符串，n 单调递增（实例内全局）。

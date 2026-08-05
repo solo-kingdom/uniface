@@ -19,8 +19,10 @@ type DAGHTTPApp[T any] struct {
 	closeErr  error
 }
 
-// New 创建一个同步 DAG HTTP 应用编排器。
-func New[T any](dagApp *app.App[T], server rpcserver.Server) (*DAGHTTPApp[T], error) {
+// Compose 组合一个已装配的同步 DAG App 与 RPC Server。
+//
+// 调用方负责在 Compose 前创建依赖时的失败回收；成功后由 DAGHTTPApp 统一关闭二者。
+func Compose[T any](dagApp *app.App[T], server rpcserver.Server) (*DAGHTTPApp[T], error) {
 	if dagApp == nil {
 		return nil, errors.New("httpapp: DAG App must not be nil")
 	}
@@ -28,6 +30,13 @@ func New[T any](dagApp *app.App[T], server rpcserver.Server) (*DAGHTTPApp[T], er
 		return nil, errors.New("httpapp: Server must not be nil")
 	}
 	return &DAGHTTPApp[T]{dagApp: dagApp, server: server}, nil
+}
+
+// New 创建一个同步 DAG HTTP 应用编排器。
+//
+// Deprecated: 使用 Compose 表达已装配依赖的组合语义，或使用 Build/BuildString 声明式构建应用。
+func New[T any](dagApp *app.App[T], server rpcserver.Server) (*DAGHTTPApp[T], error) {
+	return Compose(dagApp, server)
 }
 
 // Handle 向底层 RPC Server 注册路由。

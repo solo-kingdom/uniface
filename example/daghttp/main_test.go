@@ -53,18 +53,13 @@ func TestEchoGraphAndHandler(t *testing.T) {
 		t.Fatalf("解析 fixture 路径: %v", err)
 	}
 	logger := log.New(io.Discard, "", 0)
-	sa, err := newApp(graphDir, logger)
-	if err != nil {
-		t.Fatalf("newApp: %v", err)
-	}
 
 	srv := &recordingServer{}
-	service, err := httpapp.New(sa, srv)
+	config := newDAGHTTPConfig("", graphDir, logger)
+	config.ServerFactory = func(string) rpcserver.Server { return srv }
+	service, err := httpapp.BuildString(config)
 	if err != nil {
-		t.Fatalf("创建 DAG HTTP 应用: %v", err)
-	}
-	if err := registerEchoRoute(service, sa, logger); err != nil {
-		t.Fatalf("registerEchoRoute: %v", err)
+		t.Fatalf("BuildString: %v", err)
 	}
 	if srv.route != (rpcserver.Route{Method: http.MethodPost, Path: "/echo"}) {
 		t.Fatalf("路由 = %#v, want POST /echo", srv.route)
