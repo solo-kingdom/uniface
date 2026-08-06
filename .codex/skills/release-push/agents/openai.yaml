@@ -1,0 +1,7 @@
+interface:
+  display_name: "Release & Push"
+  short_description: "Tag and push Uniface monorepo releases (root + 8 submodules) in one step."
+  default_prompt: "Use $release-push to cut and push a new Uniface release; suggest the next version from existing tags, show a dry-run preview, then create and push all tags in one command."
+
+policy:
+  allow_implicit_invocation: true
